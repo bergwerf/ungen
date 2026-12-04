@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ungen — Live Generator Inlining Benchmark</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230b6bcb'/><text x='16' y='22' text-anchor='middle' font-family='monospace' font-weight='700' font-size='18' fill='white'>u</text></svg>"
+    />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark">ungen</span>
+          <span class="brand-sub">Conservative Generator Inlining for TypeScript</span>
+        </div>
+        <div class="pill-group" id="compile-stats"></div>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="panel hero-panel">
+        <div class="panel-head">
+          <div>
+            <h1>Live 2D Geometry &amp; Sweep-and-Prune Simulation</h1>
+            <p class="subtitle">
+              Identical TypeScript generator pipelines compiled side-by-side:
+              inlined by <code>ungen</code> vs. left untouched via
+              <code>// ungen-disable</code>.
+            </p>
+          </div>
+          <div class="controls">
+            <div class="mode-switch" role="group" aria-label="Execution mode">
+              <button id="btn-mode-opt" class="mode-btn active" type="button">
+                Optimized (ungen)
+              </button>
+              <button id="btn-mode-unopt" class="mode-btn" type="button">
+                Unoptimized (function*)
+              </button>
+            </div>
+            <label class="slider-label">
+              <span>Polygons: <strong id="lbl-count">300</strong></span>
+              <input id="rng-count" type="range" min="100" max="700" step="50" value="300" />
+            </label>
+            <label class="slider-label">
+              <span>Passes / frame: <strong id="lbl-passes">12</strong></span>
+              <input id="rng-passes" type="range" min="1" max="30" step="1" value="12" />
+            </label>
+          </div>
+        </div>
+
+        <div class="sim-grid">
+          <div class="canvas-wrap">
+            <canvas id="scene-canvas" width="760" height="400"></canvas>
+            <div class="canvas-legend">
+              <span><i class="dot dot-convex"></i>Convex</span>
+              <span><i class="dot dot-concave"></i>Concave</span>
+              <span><i class="dot dot-hit"></i>Overlapping pair</span>
+            </div>
+          </div>
+
+          <aside class="telemetry">
+            <div class="metric-card highlight">
+              <div class="metric-label">Compute Time / Frame</div>
+              <div class="metric-value" id="m-compute">-- ms</div>
+              <div class="metric-note" id="m-mode-note">Running ungen fused loops</div>
+            </div>
+            <div class="metric-row">
+              <div class="metric-card">
+                <div class="metric-label">Frame Rate</div>
+                <div class="metric-value" id="m-fps">-- fps</div>
+              </div>
+              <div class="metric-card">
+                <div class="metric-label">Collisions</div>
+                <div class="metric-value" id="m-pairs">--</div>
+              </div>
+            </div>
+            <div class="metric-row">
+              <div class="metric-card">
+                <div class="metric-label">Convex Polygons</div>
+                <div class="metric-value" id="m-convex">--</div>
+              </div>
+              <div class="metric-card">
+                <div class="metric-label">Total Area</div>
+                <div class="metric-value" id="m-area">--</div>
+              </div>
+            </div>
+            <div class="metric-card verify-card">
+              <div class="metric-label">Differential Checksum</div>
+              <div class="verify-status" id="m-verify">Pending verification...</div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Side-by-Side Live Benchmark</h2>
+            <p class="subtitle">
+              Runs both the <code>ungen</code>-optimized and
+              <code>// ungen-disable</code> functions back-to-back on the exact
+              same geometry data and verifies identical checksums.
+            </p>
+          </div>
+          <button id="btn-run-bench" class="primary-btn" type="button">
+            Run Live Comparison
+          </button>
+        </div>
+
+        <div id="bench-results" class="bench-list">
+          <div class="bench-placeholder">
+            Click "Run Live Comparison" to benchmark your browser's JavaScript engine.
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Compiled Output Inspector</h2>
+            <p class="subtitle">
+              Inspect the exact TypeScript source and the actual JavaScript
+              emitted by the <code>ungen</code> Vite plugin for this page.
+            </p>
+          </div>
+          <div class="tab-group" id="code-tabs">
+            <button class="tab-btn active" data-fn="polygon_area" type="button">
+              polygon_area
+            </button>
+            <button class="tab-btn" data-fn="polygon_convex" type="button">
+              polygon_convex
+            </button>
+            <button class="tab-btn" data-fn="sweep_collisions" type="button">
+              sweep_collisions
+            </button>
+            <button class="tab-btn" data-fn="ring_check" type="button">
+              ring_check
+            </button>
+          </div>
+        </div>
+
+        <div class="code-compare">
+          <div class="code-pane">
+            <div class="code-header">
+              <span>Original TypeScript</span>
+              <span class="tag tag-neutral">Declarative generators</span>
+            </div>
+            <pre id="code-original"></pre>
+          </div>
+          <div class="code-pane">
+            <div class="code-header">
+              <span>ungen Emitted JavaScript</span>
+              <span class="tag tag-good">Zero generators / tuples</span>
+            </div>
+            <pre id="code-transformed"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
