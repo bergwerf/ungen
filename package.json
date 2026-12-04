@@ -1,0 +1,30 @@
+{
+  "name": "ungen",
+  "version": "0.1.0",
+  "description": "Conservative build-time generator inlining for TypeScript and JavaScript",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./vite": "./src/vite.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "test:unit": "tsx --test test/unit.test.ts",
+    "test:corpus": "tsx --test test/corpus.test.ts",
+    "test:edge": "tsx --test test/edge.test.ts",
+    "test:fuzz": "tsx --test test/fuzz.test.ts",
+    "bench": "tsx bench/run.ts",
+    "demo": "vite demo --host 0.0.0.0 --port 8800",
+    "demo:build": "vite build demo"
+  },
+  "dependencies": {
+    "typescript": "^5.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "vite": "^6.2.1"
+  },
+  "packageManager": "pnpm@12.26.0"
+}
