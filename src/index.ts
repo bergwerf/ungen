@@ -2,11 +2,11 @@
 // ======================================================
 
 import ts from 'typescript'
-import * as ast from './ast'
 import * as inline from './inline'
 import * as simplify from './simplify'
+import * as dir from './ts/directive'
+import * as sym from './ts/symbol'
 
-const f = ts.factory
 const lib_cache = new Map<string, ts.SourceFile>()
 
 // === Public Types ===
@@ -15,12 +15,12 @@ export type {
   Resolved_Options,
   Transform_Options,
   Transform_Stats
-} from './ast'
-export { create_stats, default_options, resolve_options } from './ast'
+} from './ts/symbol'
+export { create_stats, default_options, resolve_options } from './ts/symbol'
 
 export interface Transform_Result {
   readonly code: string
-  readonly stats: ast.Transform_Stats
+  readonly stats: sym.Transform_Stats
 }
 
 // === Core Fixed-Point Driver ===
@@ -28,14 +28,14 @@ export interface Transform_Result {
 export function transform_source_file(
   program: ts.Program,
   source_file: ts.SourceFile,
-  options?: ast.Transform_Options,
-  shared_stats?: ast.Transform_Stats
-): { source_file: ts.SourceFile; stats: ast.Transform_Stats } {
-  const resolved = ast.resolve_options(options)
-  const stats = shared_stats ?? ast.create_stats()
-  if (ast.has_disable_file(source_file)) return { source_file, stats }
+  options?: sym.Transform_Options,
+  shared_stats?: sym.Transform_Stats
+): { source_file: ts.SourceFile; stats: sym.Transform_Stats } {
+  const resolved = sym.resolve_options(options)
+  const stats = shared_stats ?? sym.create_stats()
+  if (dir.has_disable_file(source_file)) return { source_file, stats }
 
-  const state = ast.create_state(program, source_file, resolved, stats)
+  const state = sym.create_state(program, source_file, resolved, stats)
   let current = source_file
 
   for (let i = 0; i < resolved.max_fixed_point_iters; i++) {
@@ -51,14 +51,14 @@ export function transform_source_file(
     if (state.changed) current = simplify.simplify_pass(current, state, false)
   }
 
-  if (state.imports_needed.size > 0) current = inject_imports(current, state)
+  if (state.imports_needed.size > 0) current = sym.inject_imports(current, state)
   return { source_file: current, stats }
 }
 
 export const create_transformer = (
   program: ts.Program,
-  options?: ast.Transform_Options,
-  stats?: ast.Transform_Stats
+  options?: sym.Transform_Options,
+  stats?: sym.Transform_Stats
 ): ts.TransformerFactory<ts.SourceFile> =>
   () => sf => transform_source_file(program, sf, options, stats).source_file
 
@@ -67,9 +67,9 @@ export const create_transformer = (
 export function emit_file_js(
   program: ts.Program,
   source_file: ts.SourceFile,
-  options?: ast.Transform_Options
+  options?: sym.Transform_Options
 ): Transform_Result {
-  const stats = ast.create_stats()
+  const stats = sym.create_stats()
   let code = ''
   program.emit(
     source_file,
@@ -85,7 +85,7 @@ export function emit_file_js(
 
 export function transform_source(
   code: string,
-  options?: ast.Transform_Options & {
+  options?: sym.Transform_Options & {
     readonly file_name?: string
     readonly extra_files?: Readonly<Record<string, string>>
   }
@@ -123,30 +123,4 @@ export function transform_source(
   const sf = program.getSourceFile(file_name)
   if (!sf) throw new Error(`Failed to load source file: ${file_name}`)
   return emit_file_js(program, sf, options)
-}
-
-// === Synthetic Cross-Module Imports ===
-
-function inject_imports(sf: ts.SourceFile, s: ast.State): ts.SourceFile {
-  const used = new Set<string>()
-  const walk = (n: ts.Node): void => {
-    if (ts.isIdentifier(n)) used.add(n.text)
-    ts.forEachChild(n, walk)
-  }
-  walk(sf)
-
-  const imports: ts.ImportDeclaration[] = []
-  for (const [target_file, alias] of s.imports_needed) {
-    if (!used.has(alias)) continue
-    imports.push(
-      f.createImportDeclaration(
-        undefined,
-        f.createImportClause(false, undefined, f.createNamespaceImport(ast.id(alias))),
-        f.createStringLiteral(ast.relative_spec(s.source_file.fileName, target_file))
-      )
-    )
-  }
-  return imports.length > 0
-    ? f.updateSourceFile(sf, [...imports, ...sf.statements])
-    : sf
 }

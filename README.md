@@ -105,8 +105,9 @@ inlined into callers.
 
 ## Project Structure
 
-- `src/` — Core AST analyzer, hygiene/scoping utilities, generator/consumer
-  inliner, local simplifier, fixed-point driver, and Vite plugin.
+- `src/` — Core optimizer (`index.ts`, `analyze.ts`, `inline.ts`,
+  `simplify.ts`) and Vite plugin (`vite.ts`), with TypeScript Compiler API
+  plumbing isolated in `src/ts/` (`ast.ts`, `symbol.ts`, `directive.ts`).
 - `example/` — Reusable iterable, array, ordering, and 2D computational
   geometry corpus.
 - `test/` — Differential test harness, unit tests, corpus golden checks,

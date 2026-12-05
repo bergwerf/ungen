@@ -1,224 +1,205 @@
 // Post-Inlining Local Simplifications
 // ===================================
+// Six small cleanups that turn raw inlined code into tight loops:
+//   1. Unwrap trivial IIFEs (`(() => { return E })()`, `return (...)()`, `const x = (...)()`)
+//   2. Eliminate tuple destructuring (`const [a, b] = [e1, e2]` & conditional pairs)
+//   3. Propagate fresh `const` aliases/literals and delete dead fresh `const`s
+//   4. Constant-fold booleans & prune dead `if (true)` / `if (false)` branches
+//   5. Drop unused labels & flatten non-conflicting blocks
+//   6. Lower statically typed array `for...of` to indexed `for` loops
 
 import ts from 'typescript'
-import * as ast from './ast'
+import * as ast from './ts/ast'
+import * as sym from './ts/symbol'
 
 const f = ts.factory
-const fresh_re = /^_[a-zA-Z0-9_]+_\d+$/
 
 // === Main Simplification Pass ===
 
 export function simplify_pass(
   sf: ts.SourceFile,
-  s: ast.State,
+  s: sym.State,
   lower_arrays: boolean
 ): ts.SourceFile {
   const assigned = ast.collect_assigned_names(sf)
+  const disabled = s.directives.disabled_nodes
 
-  function visit(node: ts.Node): ts.Node {
-    if (s.disabled_nodes.has(node)) return node
-
-    // Unwrap trivial single-return IIFE: `(() => { return E })()` -> `(E)`.
-    if (ts.isCallExpression(node)) {
-      const visited = ts.visitEachChild(node, visit, undefined) as ts.CallExpression
-      ast.copy_meta(node, visited, s)
-      const blk = unwrap_iife_block(visited)
-      if (blk && blk.statements.length === 1) {
-        const only = blk.statements[0]
-        if (ts.isReturnStatement(only) && only.expression) {
+  return ast.transform_blocks(
+    sf,
+    disabled,
+    (node, visit) => {
+      // 1a. `(() => { return E })()` -> `(E)`
+      if (ts.isCallExpression(node)) {
+        const visited = ts.visitEachChild(node, visit, undefined) as ts.CallExpression
+        sym.copy_meta(node, visited, s)
+        const blk = ast.unwrap_iife_block(visited)
+        if (blk && blk.statements.length === 1 && ts.isReturnStatement(blk.statements[0]) && blk.statements[0].expression) {
+          const e = blk.statements[0].expression
           s.changed = true
-          return is_atom(only.expression)
-            ? only.expression
-            : f.createParenthesizedExpression(only.expression)
+          return is_atom(e) ? e : f.createParenthesizedExpression(e)
+        }
+        return visited
+      }
+
+      // 1b. `(p) => (() => { ... })()` -> `(p) => { ... }`
+      if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
+        const blk = ast.unwrap_iife_block(node.body)
+        if (blk && !collides_with_params(blk, node.parameters)) {
+          s.changed = true
+          return f.updateArrowFunction(
+            node,
+            node.modifiers,
+            node.typeParameters,
+            node.parameters,
+            node.type,
+            node.equalsGreaterThanToken,
+            visit(blk) as ts.Block
+          )
         }
       }
-      return visited
-    }
 
-    // `(params) => (() => { ... })()` -> `(params) => { ... }`
-    if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
-      const blk = unwrap_iife_block(node.body)
-      if (blk && !collides_with_params(blk, node.parameters)) {
-        s.changed = true
-        return f.updateArrowFunction(
+      // 6. Lower statically typed array `for...of` loops.
+      if (lower_arrays && s.options.lower_array_for_of) {
+        const loop = ast.match_for_of(node, disabled)
+        if (loop) {
+          const lowered = lower_array_loop(loop.stmt, loop.label, assigned, s)
+          if (lowered) {
+            s.changed = true
+            return visit(lowered)
+          }
+        }
+      }
+
+      // 5a. Drop unused labels.
+      if (ts.isLabeledStatement(node)) {
+        const inner = visit(node.statement) as ts.Statement
+        if (!label_used(inner, node.label.text)) {
+          s.changed = true
+          return inner
+        }
+        return f.updateLabeledStatement(node, node.label, inner)
+      }
+
+      // 4. Constant branch pruning & boolean folding.
+      if (ts.isIfStatement(node)) {
+        const cond = visit(node.expression) as ts.Expression
+        const b = static_bool(cond)
+        if (b === true) {
+          s.changed = true
+          return visit(node.thenStatement)
+        }
+        if (b === false) {
+          s.changed = true
+          return node.elseStatement ? visit(node.elseStatement) : f.createEmptyStatement()
+        }
+        return f.updateIfStatement(
           node,
-          node.modifiers,
-          node.typeParameters,
-          node.parameters,
-          node.type,
-          node.equalsGreaterThanToken,
-          visit(blk) as ts.Block
+          cond,
+          visit(node.thenStatement) as ts.Statement,
+          node.elseStatement ? (visit(node.elseStatement) as ts.Statement) : undefined
         )
       }
-    }
 
-    if (ts.isBlock(node)) return f.updateBlock(node, visit_stmts(node.statements))
-    if (ts.isCaseClause(node)) {
-      return f.updateCaseClause(
-        node,
-        visit(node.expression) as ts.Expression,
-        visit_stmts(node.statements)
-      )
-    }
-    if (ts.isDefaultClause(node)) {
-      return f.updateDefaultClause(node, visit_stmts(node.statements))
-    }
-
-    if (ts.isLabeledStatement(node)) {
-      if (
-        lower_arrays &&
-        s.options.lower_array_for_of &&
-        ts.isForOfStatement(node.statement) &&
-        !s.disabled_nodes.has(node.statement)
-      ) {
-        const lowered = lower_array_loop(node.statement, node.label.text, assigned, s)
-        if (lowered) {
+      if (ts.isConditionalExpression(node)) {
+        const cond = visit(node.condition) as ts.Expression
+        const b = static_bool(cond)
+        if (b !== undefined) {
           s.changed = true
-          return visit(lowered)
+          return visit(b ? node.whenTrue : node.whenFalse)
         }
+        return f.updateConditionalExpression(
+          node,
+          cond,
+          node.questionToken,
+          visit(node.whenTrue) as ts.Expression,
+          node.colonToken,
+          visit(node.whenFalse) as ts.Expression
+        )
       }
-      const inner = visit(node.statement) as ts.Statement
-      if (!label_used(inner, node.label.text)) {
-        s.changed = true
-        return inner
-      }
-      return f.updateLabeledStatement(node, node.label, inner)
-    }
 
-    if (lower_arrays && s.options.lower_array_for_of && ts.isForOfStatement(node)) {
-      const lowered = lower_array_loop(node, undefined, assigned, s)
-      if (lowered) {
-        s.changed = true
-        return visit(lowered)
-      }
-    }
-
-    if (ts.isIfStatement(node)) {
-      const cond = visit(node.expression) as ts.Expression
-      const b = static_bool(cond)
-      if (b === true) {
-        s.changed = true
-        return visit(node.thenStatement)
-      }
-      if (b === false) {
-        s.changed = true
-        return node.elseStatement ? visit(node.elseStatement) : f.createEmptyStatement()
-      }
-      return f.updateIfStatement(
-        node,
-        cond,
-        visit(node.thenStatement) as ts.Statement,
-        node.elseStatement ? (visit(node.elseStatement) as ts.Statement) : undefined
-      )
-    }
-
-    if (ts.isConditionalExpression(node)) {
-      const cond = visit(node.condition) as ts.Expression
-      const b = static_bool(cond)
-      if (b !== undefined) {
-        s.changed = true
-        return visit(b ? node.whenTrue : node.whenFalse)
-      }
-      return f.updateConditionalExpression(
-        node,
-        cond,
-        node.questionToken,
-        visit(node.whenTrue) as ts.Expression,
-        node.colonToken,
-        visit(node.whenFalse) as ts.Expression
-      )
-    }
-
-    if (ts.isBinaryExpression(node)) {
-      const left = visit(node.left) as ts.Expression
-      const right = visit(node.right) as ts.Expression
-      const folded = fold_binary(left, node.operatorToken.kind, right)
-      if (folded) {
-        s.changed = true
-        return folded
-      }
-      return f.updateBinaryExpression(node, left, node.operatorToken, right)
-    }
-
-    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-      const op = visit(node.operand) as ts.Expression
-      const b = static_bool(op)
-      if (b !== undefined) {
-        s.changed = true
-        return b ? f.createFalse() : f.createTrue()
-      }
-      return f.updatePrefixUnaryExpression(node, op)
-    }
-
-    if (ts.isParenthesizedExpression(node)) {
-      const inner = visit(node.expression) as ts.Expression
-      return is_atom(inner) ? inner : f.updateParenthesizedExpression(node, inner)
-    }
-
-    const updated = ts.visitEachChild(node, visit, undefined)
-    ast.copy_meta(node, updated, s)
-    return updated
-  }
-
-  function visit_stmts(stmts: readonly ts.Statement[]): ts.Statement[] {
-    let list: ts.Statement[] = []
-    for (const raw of stmts) {
-      if (s.disabled_nodes.has(raw)) {
-        list.push(raw)
-        continue
-      }
-      const st = visit(raw) as ts.Statement
-      if (ts.isEmptyStatement(st)) continue
-
-      // `return (() => { ... })()` -> `{ ... }`
-      if (ts.isReturnStatement(st) && st.expression) {
-        const blk = unwrap_iife_block(st.expression)
-        if (blk) {
+      if (ts.isBinaryExpression(node)) {
+        const left = visit(node.left) as ts.Expression
+        const right = visit(node.right) as ts.Expression
+        const folded = fold_binary(left, node.operatorToken.kind, right)
+        if (folded) {
           s.changed = true
-          list.push(visit(blk) as ts.Statement)
+          return folded
+        }
+        return f.updateBinaryExpression(node, left, node.operatorToken, right)
+      }
+
+      if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+        const op = visit(node.operand) as ts.Expression
+        const b = static_bool(op)
+        if (b !== undefined) {
+          s.changed = true
+          return b ? f.createFalse() : f.createTrue()
+        }
+        return f.updatePrefixUnaryExpression(node, op)
+      }
+
+      if (ts.isParenthesizedExpression(node)) {
+        const inner = visit(node.expression) as ts.Expression
+        return is_atom(inner) ? inner : f.updateParenthesizedExpression(node, inner)
+      }
+
+      return undefined
+    },
+    (stmts, visit) => {
+      let list: ts.Statement[] = []
+      for (const raw of stmts) {
+        if (disabled.has(raw)) {
+          list.push(raw)
           continue
         }
+        const st = visit(raw) as ts.Statement
+        if (ts.isEmptyStatement(st)) continue
+
+        // 1c. `return (() => { ... })()` -> `{ ... }`
+        if (ts.isReturnStatement(st) && st.expression) {
+          const blk = ast.unwrap_iife_block(st.expression)
+          if (blk) {
+            s.changed = true
+            list.push(visit(blk) as ts.Statement)
+            continue
+          }
+        }
+
+        // 1d. `const x = (() => { ...; return E })()` -> `...; const x = E`
+        const unrolled = unwrap_stmt_iife(st)
+        if (unrolled) {
+          s.changed = true
+          for (const item of unrolled) list.push(visit(item) as ts.Statement)
+          continue
+        }
+
+        // 2. Split tuple destructuring (`const [a, b] = [e1, e2]`).
+        const split = split_tuple_stmt(st, s)
+        if (split) {
+          s.changed = true
+          list.push(...split)
+        } else {
+          list.push(st)
+        }
       }
 
-      // `const x = (() => { ...; return E })()` -> `...; const x = E`
-      const unrolled = unwrap_stmt_iife(st)
-      if (unrolled) {
-        s.changed = true
-        for (const u of unrolled) list.push(visit(u) as ts.Statement)
-        continue
-      }
-
-      const untupled = split_tuple_stmt(st, s)
-      if (untupled) {
-        s.changed = true
-        list.push(...untupled)
-      } else {
-        list.push(st)
-      }
-    }
-
-    list = flatten_safe_blocks(list, s)
-    list = eliminate_tuple_temps(list, s)
-    list = propagate_fresh_consts(list, assigned, s)
-    return list
-  }
-
-  return f.updateSourceFile(sf, visit_stmts(sf.statements))
+      list = flatten_safe_blocks(list, s)
+      list = propagate_fresh_consts(list, assigned, s)
+      return list
+    },
+    (from, to) => sym.copy_meta(from, to, s)
+  )
 }
 
 // === Tuple Destructuring Elimination ===
 
-function split_tuple_stmt(stmt: ts.Statement, s: ast.State): ts.Statement[] | undefined {
+function split_tuple_stmt(stmt: ts.Statement, s: sym.State): ts.Statement[] | undefined {
   if (!ts.isVariableStatement(stmt) || stmt.declarationList.declarations.length !== 1) return undefined
   const d = stmt.declarationList.declarations[0]
   if (!ts.isArrayBindingPattern(d.name) || !d.initializer) return undefined
 
   const flags =
     stmt.declarationList.flags & ts.NodeFlags.Const ? ts.NodeFlags.Const : ts.NodeFlags.Let
-  const init = ast.unwrap(d.initializer)
-
-  // Extract simple identifier names from `[a, b, ...]`.
   const pat = d.name
   for (const el of pat.elements) {
     if (!ts.isOmittedExpression(el) && (el.dotDotDotToken || el.initializer || !ts.isIdentifier(el.name))) {
@@ -226,6 +207,7 @@ function split_tuple_stmt(stmt: ts.Statement, s: ast.State): ts.Statement[] | un
     }
   }
 
+  const init = ast.unwrap(d.initializer)
   if (ts.isArrayLiteralExpression(init)) {
     if (init.elements.some(ts.isSpreadElement)) return undefined
     const names: string[] = []
@@ -249,7 +231,6 @@ function split_tuple_stmt(stmt: ts.Statement, s: ast.State): ts.Statement[] | un
     return names.map((n, i) => ast.var_stmt(ast.id(n), exprs[i], flags))
   }
 
-  // `const [a, b] = cond ? [e1, e2] : [e3, e4]` (when branch elements are pure).
   if (ts.isConditionalExpression(init)) {
     const wt = ast.unwrap(init.whenTrue)
     const wf = ast.unwrap(init.whenFalse)
@@ -269,7 +250,7 @@ function split_tuple_stmt(stmt: ts.Statement, s: ast.State): ts.Statement[] | un
       f_ex.push(wf.elements[i] ?? ast.id('undefined'))
     }
     if (has_self_shadow(names, t_ex) || has_self_shadow(names, f_ex)) return undefined
-    const c = ast.fresh(s, 'c')
+    const c = sym.fresh(s, 'c')
     s.stats.tuples_eliminated++
     return [
       ast.const_stmt(ast.id(c), init.condition),
@@ -291,64 +272,23 @@ function split_tuple_stmt(stmt: ts.Statement, s: ast.State): ts.Statement[] | un
   return undefined
 }
 
-function has_self_shadow(names: readonly string[], exprs: readonly ts.Expression[]): boolean {
-  const prior = new Set<string>()
-  for (let i = 0; i < names.length; i++) {
-    const refs = ast.collect_value_refs(exprs[i])
-    if (Array.from(prior).some(p => refs.has(p))) return true
-    prior.add(names[i])
-  }
-  return false
-}
-
-function eliminate_tuple_temps(stmts: ts.Statement[], s: ast.State): ts.Statement[] {
-  const out = stmts.slice()
-  for (let i = 0; i + 1 < out.length; i++) {
-    const [s1, s2] = [out[i], out[i + 1]]
-    if (
-      !ts.isVariableStatement(s1) ||
-      !ts.isVariableStatement(s2) ||
-      !(s1.declarationList.flags & ts.NodeFlags.Const) ||
-      s1.declarationList.declarations.length !== 1 ||
-      s2.declarationList.declarations.length !== 1
-    ) {
-      continue
-    }
-    const [d1, d2] = [s1.declarationList.declarations[0], s2.declarationList.declarations[0]]
-    if (!ts.isIdentifier(d1.name) || !d1.initializer || !ts.isArrayBindingPattern(d2.name) || !d2.initializer) {
-      continue
-    }
-    const tmp = d1.name.text
-    const rhs = ast.unwrap(d2.initializer)
-    if (!ts.isIdentifier(rhs) || rhs.text !== tmp) continue
-    if (out.slice(i + 2).some(st => ast.collect_value_refs(st).has(tmp))) continue
-
-    const split = split_tuple_stmt(ast.var_stmt(d2.name, d1.initializer, s2.declarationList.flags), s)
-    if (split) {
-      out.splice(i, 2, ...split)
-      s.changed = true
-      i--
-    }
-  }
-  return out
-}
-
 // === Fresh Const Copy Propagation & Dead Code Cleanup ===
 
 function propagate_fresh_consts(
   stmts: ts.Statement[],
   assigned: ReadonlySet<string>,
-  s: ast.State
+  s: sym.State
 ): ts.Statement[] {
   const out = stmts.slice()
   for (let i = 0; i < out.length; i++) {
     const st = out[i]
-    if (s.disabled_nodes.has(st) || !ts.isVariableStatement(st)) continue
+    if (s.directives.disabled_nodes.has(st) || !ts.isVariableStatement(st)) continue
     if (!(st.declarationList.flags & ts.NodeFlags.Const) || st.declarationList.declarations.length !== 1) {
       continue
     }
     const d = st.declarationList.declarations[0]
-    if (!ts.isIdentifier(d.name) || !d.initializer || !fresh_re.test(d.name.text)) continue
+    if (!ts.isIdentifier(d.name) || !d.initializer || !ast.fresh_re.test(d.name.text)) continue
+
     const name = d.name.text
     const init = ast.unwrap(d.initializer)
     const tail = out.slice(i + 1)
@@ -361,14 +301,28 @@ function propagate_fresh_consts(
       continue
     }
 
+    // Fold adjacent single-use tuple temp: `const _t = [a, b]; const [x, y] = _t`
+    if (uses === 1 && is_adjacent_tuple_destruct(out[i + 1], name)) {
+      const next = out[i + 1] as ts.VariableStatement
+      const split = split_tuple_stmt(
+        ast.var_stmt(next.declarationList.declarations[0].name, d.initializer, next.declarationList.flags),
+        s
+      )
+      if (split) {
+        out.splice(i, 2, ...split)
+        s.changed = true
+        i--
+        continue
+      }
+    }
+
     const pure_ret =
       tail.length > 0 &&
       ts.isReturnStatement(tail[tail.length - 1]) &&
       tail.slice(0, -1).every(t => ts.isVariableStatement(t) && Boolean(t.declarationList.flags & ts.NodeFlags.Const))
 
     const local_assigned = ast.collect_assigned_names(f.createBlock(tail))
-    const init_refs = ast.collect_value_refs(init)
-    const local_imm = Array.from(init_refs.keys()).every(
+    const local_imm = Array.from(ast.collect_value_refs(init).keys()).every(
       k => !local_assigned.has(k) && !tail.some(t => ast.collect_declared_names(t).has(k))
     )
 
@@ -382,7 +336,7 @@ function propagate_fresh_consts(
 
     if (can_prop) {
       const expr_map = new Map([[name, init]])
-      for (let j = i + 1; j < out.length; j++) out[j] = ast.rewrite_ast(out[j], s, { expr_map })
+      for (let j = i + 1; j < out.length; j++) out[j] = sym.rewrite(out[j], s, { expr_map })
       out.splice(i, 1)
       s.changed = true
       i--
@@ -391,21 +345,29 @@ function propagate_fresh_consts(
   return out
 }
 
+function is_adjacent_tuple_destruct(st: ts.Statement | undefined, tmp: string): boolean {
+  if (!st || !ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) return false
+  const d = st.declarationList.declarations[0]
+  if (!ts.isArrayBindingPattern(d.name) || !d.initializer) return false
+  const rhs = ast.unwrap(d.initializer)
+  return ts.isIdentifier(rhs) && rhs.text === tmp
+}
+
 // === Typed Array `for...of` Lowering ===
 
 function lower_array_loop(
   stmt: ts.ForOfStatement,
   label: string | undefined,
   assigned: ReadonlySet<string>,
-  s: ast.State
+  s: sym.State
 ): ts.Statement | undefined {
   if (stmt.awaitModifier) return undefined
   const target = ast.unwrap(stmt.expression)
-  if (!ast.is_array_expr(s, target)) return undefined
+  if (!sym.is_array_expr(s, target)) return undefined
 
-  const idx = ast.fresh(s, 'i')
+  const idx = sym.fresh(s, 'i')
   const needs_tmp = !ts.isIdentifier(target) || assigned.has(target.text)
-  const arr = needs_tmp ? ast.fresh(s, 'arr') : target.text
+  const arr = needs_tmp ? sym.fresh(s, 'arr') : target.text
   const elem = f.createElementAccessExpression(ast.id(arr), ast.id(idx))
 
   const bind = ts.isVariableDeclarationList(stmt.initializer)
@@ -439,19 +401,19 @@ function lower_array_loop(
 
 // === Block Flattening, IIFE Unwrapping & Constant Folding ===
 
-function flatten_safe_blocks(stmts: ts.Statement[], s: ast.State): ts.Statement[] {
+function flatten_safe_blocks(stmts: ts.Statement[], s: sym.State): ts.Statement[] {
   const outer = new Set<string>()
-  for (const st of stmts) collect_top_decls(st, outer)
+  for (const st of stmts) ast.collect_top_decls(st, outer)
 
   const out: ts.Statement[] = []
   for (let i = 0; i < stmts.length; i++) {
     const st = stmts[i]
-    if (!ts.isBlock(st) || s.disabled_nodes.has(st)) {
+    if (!ts.isBlock(st) || s.directives.disabled_nodes.has(st)) {
       out.push(st)
       continue
     }
     const inner = new Set<string>()
-    for (const x of st.statements) collect_top_decls(x, inner)
+    for (const x of st.statements) ast.collect_top_decls(x, inner)
 
     let conflict = Array.from(inner).some(n => outer.has(n))
     if (!conflict && inner.size > 0) {
@@ -474,15 +436,15 @@ function flatten_safe_blocks(stmts: ts.Statement[], s: ast.State): ts.Statement[
 
 function unwrap_stmt_iife(st: ts.Statement): ts.Statement[] | undefined {
   const split = (expr: ts.Expression, make: (v: ts.Expression) => ts.Statement) => {
-    const blk = unwrap_iife_block(expr)
+    const blk = ast.unwrap_iife_block(expr)
     if (!blk || blk.statements.length === 0) return undefined
     const last = blk.statements[blk.statements.length - 1]
     if (!ts.isReturnStatement(last) || !last.expression) return undefined
     const prefix = blk.statements.slice(0, -1)
     if (prefix.some(has_return)) return undefined
     const decls = new Set<string>()
-    for (const p of prefix) collect_top_decls(p, decls)
-    if (Array.from(decls).some(n => !fresh_re.test(n))) return undefined
+    for (const p of prefix) ast.collect_top_decls(p, decls)
+    if (Array.from(decls).some(n => !ast.fresh_re.test(n))) return undefined
     return [...prefix, make(last.expression)]
   }
 
@@ -505,47 +467,6 @@ function unwrap_stmt_iife(st: ts.Statement): ts.Statement[] | undefined {
         f.createBinaryExpression(lhs, f.createToken(ts.SyntaxKind.EqualsToken), v)
       )
     )
-  }
-  return undefined
-}
-
-function collect_top_decls(st: ts.Statement, out: Set<string>): void {
-  if (ts.isVariableStatement(st)) {
-    for (const d of st.declarationList.declarations) ast.collect_binding_names(d.name, out)
-  } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) {
-    out.add(st.name.text)
-  }
-}
-
-function has_return(root: ts.Node): boolean {
-  let found = false
-  const walk = (n: ts.Node): void => {
-    if (found || ts.isFunctionLike(n)) return
-    if (ts.isReturnStatement(n)) found = true
-    else ts.forEachChild(n, walk)
-  }
-  walk(root)
-  return found
-}
-
-function label_used(root: ts.Node, label: string): boolean {
-  let found = false
-  const scan = (n: ts.Node): void => {
-    if (found || ts.isFunctionLike(n)) return
-    if ((ts.isBreakStatement(n) || ts.isContinueStatement(n)) && n.label?.text === label) found = true
-    else ts.forEachChild(n, scan)
-  }
-  scan(root)
-  return found
-}
-
-function static_bool(expr: ts.Expression): boolean | undefined {
-  const u = ast.unwrap(expr)
-  if (u.kind === ts.SyntaxKind.TrueKeyword) return true
-  if (u.kind === ts.SyntaxKind.FalseKeyword) return false
-  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) {
-    const b = static_bool(u.operand)
-    return b === undefined ? undefined : !b
   }
   return undefined
 }
@@ -574,9 +495,54 @@ function fold_binary(
   return undefined
 }
 
+// === Helpers ===
+
+function has_self_shadow(names: readonly string[], exprs: readonly ts.Expression[]): boolean {
+  const prior = new Set<string>()
+  for (let i = 0; i < names.length; i++) {
+    const refs = ast.collect_value_refs(exprs[i])
+    if (Array.from(prior).some(p => refs.has(p))) return true
+    prior.add(names[i])
+  }
+  return false
+}
+
+function has_return(root: ts.Node): boolean {
+  let found = false
+  const walk = (n: ts.Node): void => {
+    if (found || ts.isFunctionLike(n)) return
+    if (ts.isReturnStatement(n)) found = true
+    else ts.forEachChild(n, walk)
+  }
+  walk(root)
+  return found
+}
+
+function label_used(root: ts.Node, label: string): boolean {
+  let found = false
+  const scan = (n: ts.Node): void => {
+    if (found || ts.isFunctionLike(n)) return
+    if ((ts.isBreakStatement(n) || ts.isContinueStatement(n)) && n.label?.text === label) found = true
+    else ts.forEachChild(n, scan)
+  }
+  scan(root)
+  return found
+}
+
+function static_bool(expr: ts.Expression): boolean | undefined {
+  const e = ast.unwrap(expr)
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true
+  if (e.kind === ts.SyntaxKind.FalseKeyword) return false
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const b = static_bool(e.operand)
+    return b === undefined ? undefined : !b
+  }
+  return undefined
+}
+
 const is_undef = (e: ts.Expression): boolean => {
-  const u = ast.unwrap(e)
-  return ts.isIdentifier(u) && u.text === 'undefined'
+  const x = ast.unwrap(e)
+  return ts.isIdentifier(x) && x.text === 'undefined'
 }
 
 const is_simple_lit = (e: ts.Expression): boolean =>
@@ -591,29 +557,21 @@ const is_simple_lit = (e: ts.Expression): boolean =>
 const is_atom = (e: ts.Expression): boolean => ts.isIdentifier(e) || is_simple_lit(e)
 
 const is_defined_lit = (e: ts.Expression): boolean => {
-  const u = ast.unwrap(e)
+  const x = ast.unwrap(e)
   return (
-    is_simple_lit(u) ||
-    ts.isArrowFunction(u) ||
-    ts.isFunctionExpression(u) ||
-    ts.isArrayLiteralExpression(u) ||
-    ts.isObjectLiteralExpression(u)
-  ) && !is_undef(u)
-}
-
-function unwrap_iife_block(expr: ts.Expression): ts.Block | undefined {
-  const u = ast.unwrap(expr)
-  if (!ts.isCallExpression(u) || u.arguments.length !== 0) return undefined
-  const fn = ast.unwrap(u.expression)
-  return ts.isArrowFunction(fn) && fn.parameters.length === 0 && ts.isBlock(fn.body)
-    ? fn.body
-    : undefined
+    !is_undef(x) &&
+    (is_simple_lit(x) ||
+      ts.isArrowFunction(x) ||
+      ts.isFunctionExpression(x) ||
+      ts.isArrayLiteralExpression(x) ||
+      ts.isObjectLiteralExpression(x))
+  )
 }
 
 function collides_with_params(block: ts.Block, params: readonly ts.ParameterDeclaration[]): boolean {
   const pnames = new Set<string>()
   for (const p of params) ast.collect_binding_names(p.name, pnames)
   const decls = new Set<string>()
-  for (const st of block.statements) collect_top_decls(st, decls)
+  for (const st of block.statements) ast.collect_top_decls(st, decls)
   return Array.from(decls).some(n => pnames.has(n))
 }
