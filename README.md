@@ -65,7 +65,7 @@ Measured via `pnpm bench` (all checksums verified bit-identical):
 ```ts
 import * as ungen from 'ungen'
 
-const result = ungen.transform_source(code, { record_stats: true })
+const result = ungen.transform_source(code)
 // Or attach to an existing ts.Program:
 // program.emit(sf, write, undefined, false, {
 //   before: [ungen.create_transformer(program)]

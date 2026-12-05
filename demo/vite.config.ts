@@ -7,10 +7,7 @@ export default defineConfig({
   plugins: [
     ungen_plugin({
       tsconfig: path.resolve(__dirname, '../tsconfig.json'),
-      inspect_files: [path.resolve(__dirname, 'simulation.ts')],
-      transform: {
-        record_stats: true
-      }
+      inspect_files: [path.resolve(__dirname, 'simulation.ts')]
     })
   ],
   server: {

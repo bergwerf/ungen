@@ -70,11 +70,7 @@ export function run_both<T = unknown>(
 
   const stats = ungen.create_stats()
   let optimized_js = ''
-  const transformer = ungen.create_transformer(
-    program,
-    { record_stats: true, ...options },
-    stats
-  )
+  const transformer = ungen.create_transformer(program, options, stats)
   program.emit(
     sf,
     (_f, text) => {
@@ -151,11 +147,7 @@ export function compile_project(
   const baseline_files = new Map<string, string>()
   const optimized_files = new Map<string, string>()
   const stats = ungen.create_stats()
-  const transformer = ungen.create_transformer(
-    program,
-    { record_stats: true, ...options },
-    stats
-  )
+  const transformer = ungen.create_transformer(program, options, stats)
 
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile) continue

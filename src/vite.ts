@@ -4,8 +4,8 @@
 import * as path from 'node:path'
 import ts from 'typescript'
 import type { Plugin } from 'vite'
-import type { Transform_Options, Transform_Stats } from './option'
-import { emit_file_js } from './transform'
+import type { Transform_Options, Transform_Stats } from './index'
+import { emit_file_js } from './index'
 
 // === Types ===
 
@@ -84,10 +84,9 @@ export function ungen_plugin(options: Vite_Plugin_Options = {}): Plugin {
       readFile: p => overrides.get(p) ?? base_host.readFile(p),
       getSourceFile: (p, lang, on_err, should_create) => {
         const content = overrides.get(p)
-        if (content !== undefined) {
-          return ts.createSourceFile(p, content, lang, true)
-        }
-        return base_host.getSourceFile(p, lang, on_err, should_create)
+        return content !== undefined
+          ? ts.createSourceFile(p, content, lang, true)
+          : base_host.getSourceFile(p, lang, on_err, should_create)
       },
       writeFile: () => {}
     }
@@ -96,13 +95,22 @@ export function ungen_plugin(options: Vite_Plugin_Options = {}): Plugin {
     return program
   }
 
-  function ensure_program(file_path: string, code: string): ts.Program {
-    const prev = overrides.get(file_path)
-    if (!program || prev !== code || !program.getSourceFile(file_path)) {
+  function run_file(file_path: string, code: string) {
+    if (!program || overrides.get(file_path) !== code || !program.getSourceFile(file_path)) {
       overrides.set(file_path, code)
-      return build_program()
+      build_program()
     }
-    return program
+    const sf = program?.getSourceFile(file_path)
+    if (!sf || !program) return undefined
+    const res = emit_file_js(program, sf, options.transform)
+    const rel = path.relative(root_dir, file_path).replace(/\\/g, '/')
+    inspected.set(rel, {
+      file: rel,
+      original: code,
+      transformed: res.code,
+      stats: res.stats
+    })
+    return res
   }
 
   return {
@@ -114,36 +122,20 @@ export function ungen_plugin(options: Vite_Plugin_Options = {}): Plugin {
     },
 
     resolveId(id) {
-      if (id === virtual_id) return resolved_virtual_id
-      return null
+      return id === virtual_id ? resolved_virtual_id : null
     },
 
     load(id) {
       if (id !== resolved_virtual_id) return null
-      if (options.inspect_files) {
-        for (const f_path of options.inspect_files) {
-          const abs = path.resolve(root_dir, f_path)
-          const rel = path.relative(root_dir, abs).replace(/\\/g, '/')
-          if (!inspected.has(rel)) {
-            const raw = ts.sys.readFile(abs)
-            if (raw !== undefined) {
-              const prog = ensure_program(abs, raw)
-              const sf = prog.getSourceFile(abs)
-              if (sf) {
-                const res = emit_file_js(prog, sf, options.transform)
-                inspected.set(rel, {
-                  file: rel,
-                  original: raw,
-                  transformed: res.code,
-                  stats: res.stats
-                })
-              }
-            }
-          }
+      for (const f_path of options.inspect_files ?? []) {
+        const abs = path.resolve(root_dir, f_path)
+        const rel = path.relative(root_dir, abs).replace(/\\/g, '/')
+        if (!inspected.has(rel)) {
+          const raw = ts.sys.readFile(abs)
+          if (raw !== undefined) run_file(abs, raw)
         }
       }
-      const entries = Object.fromEntries(inspected.entries())
-      return `export const modules = ${JSON.stringify(entries)}\n`
+      return `export const modules = ${JSON.stringify(Object.fromEntries(inspected))}\n`
     },
 
     handleHotUpdate(ctx) {
@@ -153,35 +145,17 @@ export function ungen_plugin(options: Vite_Plugin_Options = {}): Plugin {
 
     transform(code, id) {
       const file_path = id.split('?')[0]
-      if (!include.test(file_path) || exclude.test(file_path)) {
-        return null
-      }
-
-      const prog = ensure_program(file_path, code)
-      const sf = prog.getSourceFile(file_path)
-      if (!sf) return null
-
-      const result = emit_file_js(prog, sf, options.transform)
-      const total_changes =
-        result.stats.generators_inlined +
-        result.stats.consumers_inlined +
-        result.stats.wrappers_inlined +
-        result.stats.spreads_lowered +
-        result.stats.array_loops_lowered
-
-      const rel = path.relative(root_dir, file_path).replace(/\\/g, '/')
-      inspected.set(rel, {
-        file: rel,
-        original: code,
-        transformed: result.code,
-        stats: result.stats
-      })
-
-      if (total_changes === 0) return null
-      return {
-        code: result.code,
-        map: null
-      }
+      if (!include.test(file_path) || exclude.test(file_path)) return null
+      const res = run_file(file_path, code)
+      if (!res) return null
+      const s = res.stats
+      const total =
+        s.generators_inlined +
+        s.consumers_inlined +
+        s.wrappers_inlined +
+        s.spreads_lowered +
+        s.array_loops_lowered
+      return total > 0 ? { code: res.code, map: null } : null
     }
   }
 }
